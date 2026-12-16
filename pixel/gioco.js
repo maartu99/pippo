@@ -154,7 +154,14 @@ function musicTick() {
 function toggleSound() { SND.on = !SND.on; if (SND.master) SND.master.gain.value = SND.on ? 0.9 : 0; }
 
 // ---------------------------------------------------------------- stato
-const G = 620, JUMP = 236, RUN = 88, ACC = 900, CLIMB = 46;
+// Salto tarato con jump_tuner.py: 3.4 tile (16 px) in 0.36 s a 120 Hz -> apice simulato 53 px.
+const G_UP = 840, G_DOWN = 1511, JUMP = 302, JUMP_CUT = 0.5, APEX_HANG = 0.5, APEX_TH = 120,
+  MAX_FALL = 396, RUN = 96, ACC = 1200, AIR = 0.65, CLIMB = 52, COYOTE_T = 12, BUFFER_T = 14;
+const G = G_UP;
+const fx = { squash: 0, stop: 0 };
+const dusts = [];
+function dust(x, y, n) { for (let i = 0; i < n; i++) dusts.push({ x: x + (Math.random() - 0.5) * 10, y: y - 1, vx: (Math.random() - 0.5) * 50, vy: -Math.random() * 25, t: 0 }); }
+let tick = 0, lastGround = -1e9, lastPress = -1e9;
 const P = { x: 0, y: 0, vx: 0, vy: 0, ground: false, coyote: 0, buffer: 0, hold: 0, mode: 'normale', rope: -1,
   stun: 0, spin: 0, anim: 0, climbd: 0, cling: false, plat: -1, face: 1 };
 let cam = { x: 0, y: 0 };
@@ -173,9 +180,12 @@ function restart() {
   if (!BOT) setTimeout(() => say('a sinistra ti muovi - a destra salti, tenuto premuto ti aggrappi', 5), 4200);
 }
 function say(s, d) { msg = s; msgT = d; }
+const hint = {};
+const stats = { knocks: 0, from: 0, maxDrop: 0 };
 
 // ---------------------------------------------------------------- fisica
 function update(dt) {
+  if (fx.stop > 0) { fx.stop -= dt; readInput(); return; }
   t += dt;
   readInput();
   if (BOT) bot();
@@ -184,7 +194,7 @@ function update(dt) {
   P.hold = inp.jump ? P.hold + dt : 0;
   if (P.stun > 0) {
     P.stun -= dt; P.spin += dt * 16;
-    P.vy += G * dt; P.x += P.vx * dt;
+    P.vy = Math.min(P.vy + G_DOWN * 0.8 * dt, MAX_FALL); P.x += P.vx * dt;
     move(dt);
   } else if (P.mode === 'corda') {
     const r = L.ropes[P.rope];
@@ -193,23 +203,29 @@ function update(dt) {
     P.y += v * dt; { const c0 = Math.floor(P.climbd / 10); P.climbd += Math.abs(v * dt); if (Math.floor(P.climbd / 10) !== c0) play('corda'); }
     if (P.y <= r.y0) { P.y = r.y0 - 14; P.mode = 'normale'; P.vy = 0; P.x = r.x + (inp.ax < 0 ? -6 : 6); }
     else if (P.y >= r.y1) { P.y = r.y1; P.mode = 'normale'; }
-    if (inp.jumpPressed) { play('salto'); P.mode = 'normale'; P.vy = -JUMP * 0.75; P.vx = (inp.ax || P.face) * RUN; P.ropeCool = 0.3; }
+    if (inp.jumpPressed) { play('salto'); P.mode = 'normale'; P.vy = -JUMP * 0.7; P.vx = (inp.ax || P.face) * RUN; P.ropeCool = 0.3; }
   } else {
-    if (P.ground) P.coyote = 0.1; else P.coyote -= dt;
-    P.buffer -= dt;
-    if (inp.jumpPressed && !(danger && P.ground)) P.buffer = 0.12;
-    if (P.buffer > 0 && P.coyote > 0) { play('salto'); P.vy = -JUMP; P.buffer = 0; P.coyote = 0; P.ground = false; }
-    if (inp.jumpReleased && P.vy < -60) P.vy *= 0.5;
+    // coyote e buffer contati in tick interi (niente timer float che perdono un tick)
+    tick++;
+    if (P.ground && P.vy >= 0) lastGround = tick;
+    if (inp.jumpPressed && !(danger && P.ground)) lastPress = tick;
+    if (tick - lastPress <= BUFFER_T && tick - lastGround <= COYOTE_T) {
+      play('salto'); P.vy = -JUMP; lastPress = lastGround = -1e9; P.ground = false;
+      if (!inp.jump) P.vy *= JUMP_CUT;
+      fx.squash = -1; dust(P.x, P.y, 4);
+    } else if (inp.jumpReleased && P.vy < 0) P.vy *= JUMP_CUT;
     P.cling = P.ground && inp.jump && (danger || P.hold > 0.15);
     const want = P.cling ? 0 : inp.ax * RUN;
-    const a = (P.ground ? ACC : ACC * 0.7) * dt;
+    const a = (P.ground ? ACC : ACC * AIR) * dt;
     P.vx += Math.max(-a, Math.min(a, want - P.vx));
     if (inp.ax) P.face = Math.sign(inp.ax);
-    P.vy += G * (P.vy > 0 ? 1.35 : 1) * dt;
-    P.vy = Math.min(P.vy, 420);
+    let g = P.vy > 0 ? G_DOWN : G_UP;
+    if (inp.jump && Math.abs(P.vy) < APEX_TH) g *= APEX_HANG;
+    P.vy = Math.min(P.vy + g * dt, MAX_FALL);
     P.x += P.vx * dt;
     move(dt);
     // corde: si prendono spingendo su, o saltandoci contro
+    if (!hint.corda && L.ropes.some(r => Math.abs(P.x - r.x) < 30 && Math.abs(P.y - r.y1) < 20)) { hint.corda = 1; say('corda: spingi il joystick in su per arrampicarti', 3.5); }
     P.ropeCool = (P.ropeCool || 0) - dt;
     if (P.ropeCool <= 0) for (let i = 0; i < L.ropes.length; i++) {
       const r = L.ropes[i];
@@ -222,6 +238,9 @@ function update(dt) {
   P.x = Math.max(8, Math.min(L.W - 8, P.x));
   updateArms(dt);
   updateTeeth(dt);
+  for (const d of dusts) { d.t += dt; d.x += d.vx * dt; d.y += d.vy * dt; d.vy += 60 * dt; }
+  while (dusts.length && dusts[0].t > 0.45) dusts.shift();
+  fx.squash *= Math.pow(0.0005, dt);
   for (const p of puffs) p.t += dt;
   while (puffs.length && puffs[0].t > 0.8) puffs.shift();
   if (msgT > 0) msgT -= dt;
@@ -234,11 +253,12 @@ function move(dt) {
   P.y += P.vy * dt;
   P.ground = false; P.plat = -1;
   if (P.vy >= 0) {
-    if (P.y >= L.ground) { if (P.vy > 120) play('atterra'); P.y = L.ground; P.vy = 0; P.ground = true; }
-    if (!(P.stun > 0.35)) for (let i = 0; i < L.plats.length; i++) {
+    if (P.y >= L.ground) { if (P.vy > 120) { play('atterra'); fx.squash = Math.min(1, P.vy / 380); dust(P.x, L.ground, 6); } P.y = L.ground; P.vy = 0; P.ground = true; }
+    if (!(P.stun > 0.45)) for (let i = 0; i < L.plats.length; i++) {
       const p = L.plats[i];
       if (P.x > p.x + 2 && P.x < p.x + p.w - 2 && prev <= p.y + 0.5 && P.y >= p.y) {
-        if (P.vy > 120) play('atterra');
+        if (P.vy > 120) { play('atterra'); fx.squash = Math.min(1, P.vy / 380); dust(P.x, p.y, P.vy > 300 ? 8 : 4); }
+        if (stats.from) { stats.maxDrop = Math.max(stats.maxDrop, p.y - stats.from); stats.from = 0; }
         P.y = p.y; P.vy = 0; P.ground = true; P.plat = i; break;
       }
     }
@@ -263,21 +283,24 @@ function updateArms(dt) {
       const other = arms.some(o => o !== a && o.state !== 0);
       if (a.cool <= 0 && mine && reach && !other && state === 'gioco' && P.mode !== 'corda' && P.stun <= 0) {
         a.state = 1; a.t = 0; a.from = { ...a.hand }; a.hit = false; play('carica');
+        if (!hint.mano) { hint.mano = 1; say('arriva uno schiaffo! tieni premuto il salto per aggrapparti', 3); }
       }
     } else if (a.state === 1) {          // carica: la mano sale di lato e trema
       const k = Math.min(a.t / 0.85, 1), e = k * k * (3 - 2 * k);
       a.to = { x: tx + a.side * 70, y: ty - 46 };
       a.hand = { x: a.from.x + (a.to.x - a.from.x) * e + Math.sin(t * 70) * 2 * k, y: a.from.y + (a.to.y - a.from.y) * e + Math.cos(t * 55) * 2 * k };
-      if (a.t >= 0.85) { a.state = 2; a.t = 0; a.from = { ...a.hand }; a.to = { x: tx - a.side * 46, y: ty + 6 }; }
+      if (a.t >= 0.85) { stats.attacks = (stats.attacks || 0) + 1; a.state = 2; a.t = 0; a.from = { ...a.hand }; a.to = { x: tx - a.side * 46, y: ty + 6 }; }
     } else if (a.state === 2) {          // schiaffo
       const k = Math.min(a.t / 0.16, 1);
+      // lo schiaffo insegue Pippo: scappare non basta, bisogna aggrapparsi
+      a.to = { x: tx - a.side * 30, y: ty + 4 };
       a.hand = { x: a.from.x + (a.to.x - a.from.x) * k, y: a.from.y + (a.to.y - a.from.y) * k };
-      if (!a.hit && P.mode !== 'corda' && Math.hypot(a.hand.x - tx, a.hand.y - ty) < 20) {
-        a.hit = true; shake = 0.25;
-        if (P.cling) { play('resiste'); puffs.push({ x: tx, y: ty - 10, t: 0, w: 'SCHIAFF!' }); say('si aggrappa e resiste', 1.5); }
+      if (!a.hit && P.mode !== 'corda' && Math.hypot(a.hand.x - tx, a.hand.y - ty) < 26) {
+        a.hit = true; shake = 0.3; fx.stop = 0.09;
+        if (P.cling) { stats.resisted = (stats.resisted || 0) + 1; play('resiste'); puffs.push({ x: tx + a.side * 22, y: ty - 34, t: 0, w: 'SCHIAFF!' }); say('si aggrappa e resiste', 1.5); }
         else {
-          play('schiaffo'); puffs.push({ x: tx, y: ty - 10, t: 0, w: 'SCHIAFF!' });
-          P.mode = 'normale'; P.stun = 0.6; P.spin = 0; P.vx = -a.side * 150; P.vy = -170;
+          play('schiaffo'); puffs.push({ x: tx + a.side * 22, y: ty - 34, t: 0, w: 'SCHIAFF!' });
+          stats.knocks++; stats.from = P.y; P.mode = 'normale'; P.stun = 0.6; P.spin = 0; P.vx = -a.side * 150; P.vy = -170;
         }
       }
       if (a.t >= 0.16) { if (!a.hit) play('puff'); if (!a.hit) puffs.push({ x: a.hand.x, y: a.hand.y, t: 0, w: 'PUFF!' }); a.state = 3; a.t = 0; }
@@ -285,7 +308,7 @@ function updateArms(dt) {
     else if (a.state === 4) {
       const k = Math.min(a.t / 0.8, 1), e = k * k * (3 - 2 * k);
       a.hand = { x: a.from.x + (a.hip.x - a.from.x) * e, y: a.from.y + (a.hip.y - a.from.y) * e };
-      if (k >= 1) { a.state = 0; a.cool = 2.4 + Math.random() * 1.8; }
+      if (k >= 1) { a.state = 0; a.cool = 3.2 + Math.random() * 2.0; }
     }
     // limite di portata
     const dx = a.hand.x - a.sh.x, dy = a.hand.y - a.sh.y, d = Math.hypot(dx, dy), mx = L1 + L2 - 4;
@@ -392,9 +415,12 @@ function draw() {
   b.save();
   b.translate(px, py - 15);
   if (P.stun > 0) b.rotate(P.spin);
+  if (Math.abs(fx.squash) > 0.02 && P.mode !== 'corda') { const k = fx.squash * 0.22; b.translate(0, 15); b.scale(1 + k, 1 - k); b.translate(0, -15); }
   if (P.mode === 'corda') b.translate(Math.round(Math.sin(P.climbd * 0.4)), 0);
   b.drawImage(IMG.pippo, f * L.fw, 0, L.fw, L.fh, -13, -15, L.fw, L.fh);
   b.restore();
+  for (const d of dusts) { b.globalAlpha = Math.max(0, 1 - d.t / 0.45); b.fillStyle = '#b8b0c8'; b.fillRect(Math.round(d.x - cx), Math.round(d.y - cy), 2, 2); }
+  b.globalAlpha = 1;
   if (danger && state === 'gioco') {
     b.fillStyle = (Math.floor(t * 8) % 2) ? '#ffd46e' : '#e88a3c';
     b.fillRect(px - 1, py - 40, 2, 6); b.fillRect(px - 1, py - 32, 2, 2);
@@ -416,8 +442,16 @@ function draw() {
   // messaggi
   if (msgT > 0 && msg) {
     b.globalAlpha = Math.min(1, msgT);
-    b.font = '8px monospace'; b.fillStyle = '#07060c';
-    b.fillText(msg, W / 2 + 1, 15); b.fillStyle = '#e8e2d2'; b.fillText(msg, W / 2, 14);
+    b.font = '8px monospace';
+    const words = msg.split(' '), lines = [''];
+    for (const w of words) {
+      const tryL = lines[lines.length - 1] ? lines[lines.length - 1] + ' ' + w : w;
+      if (b.measureText(tryL).width > W - 90 && lines[lines.length - 1]) lines.push(w); else lines[lines.length - 1] = tryL;
+    }
+    lines.forEach((l, i) => {
+      b.fillStyle = '#07060c'; b.fillText(l, W / 2 + 1, 15 + i * 10);
+      b.fillStyle = '#e8e2d2'; b.fillText(l, W / 2, 14 + i * 10);
+    });
     b.globalAlpha = 1;
   }
   if (state === 'fine') {
@@ -501,7 +535,7 @@ function bot() {
   if (P.ground && P.plat >= 0 && P.plat < botCur) botCur = P.plat;
   const tgt = L.plats[botCur + 1];
   if (!tgt) { want(Math.sign(((L.mouth.x0 + L.mouth.x1) / 2) - P.x) * (teethK > 0.05 || (t % 3.4) > 1.4 ? 0 : 1), 0, false); return; }
-  if (danger && P.ground) { want(0, 0, true); return; }
+  if (danger && P.ground) { if (/nocling/.test(location.search)) { want(Math.sign((tgt.x + tgt.w / 2) - P.x) * 0.5, 0, false); return; } want(0, 0, true); return; }
   // corda verso il bersaglio?
   const r = L.ropes.find(r => Math.abs(r.y0 - 14 - tgt.y) < 3);
   if (P.mode === 'corda') { want(0, -1, false); return; }
@@ -547,7 +581,7 @@ Promise.all([fetch('livello.json').then(r => r.json()), ...NAMES.map(n => new Pr
   const i = new Image(); i.onload = () => { IMG[n] = i; res(); }; i.src = 'img/' + n + '.png';
 }))]).then(([lvl]) => {
   L = lvl; resize(); initArms(); restart();
-  window.__g = { P, L, get state() { return state; }, get t() { return t; }, cam, get botCur() { return botCur; }, get suono() { return SND.ctx ? SND.ctx.state + ' ' + SND.step : 'spento'; } };
+  window.__g = { P, L, get state() { return state; }, get t() { return t; }, cam, get botCur() { return botCur; }, stats, get suono() { return SND.ctx ? SND.ctx.state + ' ' + SND.step : 'spento'; } };
   requestAnimationFrame(loop);
 });
 })();
